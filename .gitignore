@@ -1,0 +1,6 @@
+dist/
+release/
+build/
+*.spec
+__pycache__/
+secret.py
