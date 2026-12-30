@@ -49,10 +49,27 @@ def wait():
 errors=[]
 QMessageBox.warning=lambda *args:errors.append(args[-1])
 w.password.setText('wrong-'+password);w.login();wait()
+assert not w.loginPath.exists()
 assert errors and not w.online and not w.proc.processEnvironment().contains('RSYNC_PASSWORD')
 w.password.setText(password);w.login()
 wait();assert w.online and '中文 文件.txt' in w.files and '新 组' in w.folders.values()
 assert not w.password.text() and password not in w.path.read_text('utf8') and w.url.endswith('/documents/')
+assert w.loginPath.exists() and password.encode() not in w.loginPath.read_bytes()
+assert a.json.loads(a.protectLogin(w.loginPath.read_bytes(),True))==['127.0.0.1',str(port),'test','documents',password]
+def restart():
+    global w
+    w.timer.stop();w.tray.hide();w.floating.hide();w.hide();w.deleteLater();QTest.qWait(60)
+    w=a.Window();w.show();QTest.qWait(100);wait()
+restart()
+assert w.online and w.autoAttempt and w.module.text()=='documents' and not w.password.text()
+secret.write_text('test:'+secrets.token_urlsafe(24)+'\n')
+restart()
+assert not w.online and not w.loginPath.exists() and not w.password.text()
+secret.write_text('test:'+password+'\n')
+w.password.setText(password);w.login();wait();assert w.online
+w.logout();assert not w.loginPath.exists()
+restart();assert not w.online and not w.user.text()
+w.user.setText('test');w.module.setText('documents');w.password.setText(password);w.login();wait()
 assert w.windowTitle()==w.caption.text()=='轻链同步-test'
 assert w.windowFlags() & a.Qt.FramelessWindowHint
 QTest.qWait(80)

@@ -4,7 +4,30 @@ from datetime import datetime
 from PySide6.QtCore import *
 from PySide6.QtGui import *
 from PySide6.QtWidgets import *
+import ctypes
+from ctypes import wintypes
 VERSION="V2.0"
+
+class DataBlob(ctypes.Structure):
+    _fields_=[('size',wintypes.DWORD),('data',ctypes.c_void_p)]
+
+def protectLogin(data,decode=False):
+    """Windows DPAPI, current user only. Never prompt or use machine scope."""
+    buf=ctypes.create_string_buffer(data)
+    source=DataBlob(len(data),ctypes.cast(buf,ctypes.c_void_p))
+    output=DataBlob()
+    api=ctypes.WinDLL('crypt32',use_last_error=True)
+    fn=api.CryptUnprotectData if decode else api.CryptProtectData
+    fn.argtypes=[ctypes.POINTER(DataBlob),ctypes.c_void_p,ctypes.c_void_p,
+                 ctypes.c_void_p,ctypes.c_void_p,wintypes.DWORD,ctypes.POINTER(DataBlob)]
+    fn.restype=wintypes.BOOL
+    if not fn(ctypes.byref(source),None,None,None,None,1,ctypes.byref(output)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:return ctypes.string_at(output.data,output.size)
+    finally:
+        ctypes.memset(output.data,0,output.size)
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(output.data))
+
 
 META='.rsynclink'
 ROOT=Path(sys.executable if getattr(sys,'frozen',False) else __file__).parent
@@ -219,7 +242,7 @@ class Window(QWidget):
         self.user=QLineEdit();self.user.setPlaceholderText('账号')
         self.module=QLineEdit();self.module.setPlaceholderText('模块名')
         self.password=QLineEdit();self.password.setEchoMode(QLineEdit.Password)
-        self.password.setPlaceholderText('请输入密码，仅本次登录使用')
+        self.password.setPlaceholderText('登录后加密保存，下次自动登录')
         for field in (self.host,self.port,self.user,self.module,self.password):
             field.setFixedHeight(35);field.setStyleSheet('padding:0 10px;border-radius:11px')
             field.returnPressed.connect(self.login)
@@ -245,6 +268,44 @@ class Window(QWidget):
         self.edges=[Edge(self,edge,cursor) for edge,cursor in [
             (L,Qt.SizeHorCursor),(R,Qt.SizeHorCursor),(T,Qt.SizeVerCursor),(B,Qt.SizeVerCursor),
             (L|T,Qt.SizeFDiagCursor),(R|T,Qt.SizeBDiagCursor),(L|B,Qt.SizeBDiagCursor),(R|B,Qt.SizeFDiagCursor)]]
+        self.loginPath=DATA/'login.dpapi'
+        self.autoAttempt=False
+        self.reconnect=QTimer(self);self.reconnect.setSingleShot(True)
+        self.reconnect.timeout.connect(self.restoreLogin)
+        for field in (self.host,self.port,self.user,self.module,self.password):
+            field.textEdited.connect(self.reconnect.stop)
+        if self.loginPath.is_file():self.reconnect.start(0)
+
+    def restoreLogin(self):
+        if self.online or self.active or not self.loginPath.is_file():return
+        try:
+            saved=json.loads(protectLogin(self.loginPath.read_bytes(),True))
+            if not isinstance(saved,list) or len(saved)!=5 or not all(isinstance(v,str) and v for v in saved):
+                raise ValueError()
+        except (ValueError,OSError):
+            self.info('无法读取登录信息，请重新登录');return
+        for field,value in zip((self.host,self.port,self.user,self.module),saved):
+            field.setText(value)
+        self.login(saved[4])
+
+    def rememberLogin(self):
+        fields=[x.text().strip() for x in (self.host,self.port,self.user,self.module)]
+        fields.append(self.proc.processEnvironment().value('RSYNC_PASSWORD'))
+        try:
+            content=protectLogin(json.dumps(fields,ensure_ascii=False).encode('utf8'))
+            tmp=self.loginPath.with_suffix('.tmp')
+            tmp.write_bytes(content);tmp.replace(self.loginPath)
+        except OSError:
+            QMessageBox.warning(self,'自动登录','登录成功，但无法加密保存登录信息。下次启动请重新登录。')
+
+    def forgetLogin(self):
+        self.reconnect.stop()
+        try:self.loginPath.unlink(missing_ok=True)
+        except OSError:
+            QMessageBox.warning(self,'自动登录','无法清除保存的登录信息，请检查本机目录权限。')
+            return False
+        return True
+
     def placeTools(self,online):
         self.header.removeWidget(self.settings);self.actionsRow.layout().removeWidget(self.settings)
         if online:self.actionsRow.layout().addWidget(self.settings)
@@ -395,9 +456,13 @@ class Window(QWidget):
         except OSError:pass
         b.triggered.connect(startup)
         if self.online:
-            a=m.addAction('切换账号',self.logout);a.setEnabled(not self.jobs and not self.active)
+            a=m.addAction('退出登录 / 切换账号',self.logout);a.setEnabled(not self.jobs and not self.active)
+        elif self.loginPath.is_file():
+            a=m.addAction('清除自动登录信息',self.logout);a.setEnabled(not self.jobs and not self.active)
         m.exec(QCursor.pos())
     def logout(self):
+        if not self.forgetLogin():return
+        self.paused=False;self.updatePause()
         self.applyMode(False);self.seen.clear()
         self.module.clear();self.password.clear();self.sessionPassword()
         self.online=False;self.setAcceptDrops(False);self.stack.setCurrentIndex(0);self.search.clear();self.filterBtn.setChecked(False);self.setWindowTitle('轻链同步');self.placeTools(False);self.caption.setToolTip('');self.closedGroups.clear();self.user.clear();self.links={};self.files={};self.folders={};self.remoteDirs=set();self.parents={};self.retry.clear();self.info('等待登录')
@@ -420,14 +485,17 @@ class Window(QWidget):
         if value is None:env.remove('RSYNC_PASSWORD')
         else:env.insert('RSYNC_PASSWORD',value)
         self.proc.setProcessEnvironment(env)
-    def login(self):
+    def login(self,savedPassword=None):
         if not self.enter.isEnabled() or self.online:return
         h,p,u,m=[x.text().strip() for x in (self.host,self.port,self.user,self.module)]
         if not re.fullmatch(r'[\w.-]+',h) or not p.isdigit() or not 0<int(p)<65536:return self.info('请检查服务器地址和端口')
         if not re.fullmatch(r'[\w.-]+',u) or not valid(u):return self.info('请检查账号')
         if not re.fullmatch(r'[\w. -]+',m) or m in ('.','..'):return self.info('请检查模块名')
-        if not self.password.text():return self.info('请输入密码')
-        self.sessionPassword(self.password.text());self.password.clear()
+        self.autoAttempt=savedPassword is not None
+        password=savedPassword if self.autoAttempt else self.password.text()
+        if not password:return self.info('请输入密码')
+        self.reconnect.stop()
+        self.sessionPassword(password);self.password.clear()
         self.cfg.update(host=h,port=p);self.url=f'rsync://{u}@{h}:{p}/{m}/'
         self.stack.widget(0).setEnabled(False);self.enter.setEnabled(False);self.enqueue('login')
     def refresh(self):self.enqueue('list')
@@ -489,18 +557,24 @@ class Window(QWidget):
         if self.interrupted and code:
             if not (link=='watch' and k in self.held):self.jobs.insert(0,self.active)
         elif code:
+            autoFailure=op=='login' and self.autoAttempt
             if op=='login':self.sessionPassword()
             if op=='pullLayout':
                 self.metaBlocked=True;self.connected()
             if op in ('pullLayout','pushLayout'):raw='.rsynclink 配置同步失败，已保留本机分组。\n'+raw
             self.retry[k]=time.time()+60;self.info('操作失败 · '+raw[:100])
-            QMessageBox.warning(self,'同步失败',raw[-900:] or '请检查网络和权限')
+            if autoFailure and 'auth failed' in raw.lower():
+                self.forgetLogin();self.info('密码已失效，请重新登录');self.password.setFocus()
+            elif autoFailure and (code in (10,12,30,35) or 'connection refused' in raw.lower()):
+                self.info('连接失败，30 秒后重试');self.reconnect.start(30000)
+            else:QMessageBox.warning(self,'同步失败',raw[-900:] or '请检查网络和权限')
         elif op in ('list','login','check'):
             self.files,self.remoteDirs=parse(raw)
             meta=self.files.pop(META,None)
             collisions=[k for k in self.files if k.casefold()==META]
             for k in collisions:self.files.pop(k,None)
             if op=='login':
+                if not self.autoAttempt:self.rememberLogin()
                 self.order=self.cfg.setdefault('order',{}).setdefault(self.url,[])
                 self.copies=self.cfg.setdefault('copies',{}).setdefault(self.url,{})
                 self.held=self.cfg.setdefault('pausedFiles',{}).setdefault(self.url,{})
